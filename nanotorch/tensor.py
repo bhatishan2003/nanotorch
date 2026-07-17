@@ -65,22 +65,75 @@ class Tensor:
     def mean(self, axis=None):
         return MeanTensor(self, axis=axis)
 
-    def backward(self, grad=None):
-        # print("Backward of tensor: ", self.data,self.grad)
-        self.grad = grad
-
     def relu(self):
         return ReluTensor(self)
-    
+
     def tanh(self):
         return TanhTensor(self)
-    
+
     def sigmoid(self):
         return SigmoidTensor(self)
 
-
     def abs(self):
         return AbsTensor(self)
+
+    def reshape(self, *shape):
+        if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+            shape = tuple(shape[0])
+        return ReshapeTensor(self, shape)
+
+    def _parents(self):
+        """Direct graph dependencies (inputs) of this node, if any.
+        Generic over however many Tensor-valued attributes a node holds
+        (binary ops have two, e.g. Conv2DTensor has three: input/weight/bias)."""
+        return [v for v in self.__dict__.values() if isinstance(v, Tensor)]
+
+    def _local_backward(self):
+        """Push self.grad (already fully accumulated) into direct parents.
+        Leaf tensors have no parents, so this is a no-op by default."""
+        pass
+
+    def backward(self, grad=None):
+        """
+        Reverse-mode autograd entry point.
+
+        Builds a single topological order of the graph reachable from this
+        node (each node visited exactly once, however many times it is
+        reused downstream), then walks it in reverse, accumulating
+        gradients into each node before it propagates them further.
+
+        This avoids re-walking shared subgraphs once per consumer, which is
+        what made backward() on architectures with heavy value reuse
+        (e.g. LSTM's hidden/cell state feeding four gates per timestep)
+        blow up combinatorially with sequence length.
+        """
+        if grad is None:
+            grad = np.ones_like(self.data)
+        grad = np.asarray(grad)
+
+        # Iterative post-order DFS: dependencies land in `topo` before the
+        # nodes that depend on them. Iterative (not recursive) so graph
+        # depth (e.g. long sequences) can't blow the Python call stack.
+        topo = []
+        visited = {id(self)}
+        stack = [(self, iter(self._parents()))]
+        while stack:
+            node, children = stack[-1]
+            for parent in children:
+                if id(parent) not in visited:
+                    visited.add(id(parent))
+                    stack.append((parent, iter(parent._parents())))
+                    break
+            else:
+                topo.append(node)
+                stack.pop()
+
+        for node in topo:
+            node.grad = np.zeros_like(node.data)
+        self.grad = grad
+
+        for node in reversed(topo):
+            node._local_backward()
 
 
 class AbsTensor(Tensor):
@@ -88,14 +141,11 @@ class AbsTensor(Tensor):
         super().__init__(np.abs(x.data))
         self._x = x
 
-    def backward(self, grad=None):
-        if grad is None:
-            grad = np.ones_like(self.data)
-
+    def _local_backward(self):
+        grad = self.grad
         x_grad = grad * np.sign(self._x.data)
         assert x_grad.shape == self._x.shape()
-        # print("Backward of absolute",self.data,x_grad)
-        self._x.backward(x_grad)
+        self._x.grad = self._x.grad + x_grad
 
 class MulTensor(Tensor):
     def __init__(self, x, y):
@@ -104,20 +154,16 @@ class MulTensor(Tensor):
         self._x = x
         self._y = y
 
-    def backward(self, grad=None):
-        # print("Backward of muliply")
-        if grad is None:
-           grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
-        grad = np.asarray(grad)
         x_grad = grad * self._y.data
         y_grad = grad * self._x.data
 
-        assert x_grad.shape == self._x.shape
-        assert y_grad.shape == self._y.shape
-        # print("Backward of multiply",self.data,x_grad,y_grad)
-        self._x.backward(x_grad)
-        self._y.backward(y_grad)
+        assert x_grad.shape == self._x.shape()
+        assert y_grad.shape == self._y.shape()
+        self._x.grad = self._x.grad + x_grad
+        self._y.grad = self._y.grad + y_grad
 
 
 class ReluTensor(Tensor):
@@ -125,15 +171,12 @@ class ReluTensor(Tensor):
         super().__init__(np.maximum(x.data, 0))
         self._x = x
 
-    def backward(self, grad=None):
-        
-        if grad is None:
-            grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
         x_grad = grad * (self._x.data > 0).astype(float)
         assert x_grad.shape == self._x.data.shape
-        # print("Backward of relu",self.data,x_grad)
-        self._x.backward(x_grad)
+        self._x.grad = self._x.grad + x_grad
 
 class TanhTensor(Tensor):
     def __init__(self, x):
@@ -141,14 +184,13 @@ class TanhTensor(Tensor):
         super().__init__(data)
         self._x = x
 
-    def backward(self, grad=None):
-        if grad is None:
-            grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
         x_grad = grad * (1 - self.data ** 2)
         assert x_grad.shape == self._x.data.shape
 
-        self._x.backward(x_grad)
+        self._x.grad = self._x.grad + x_grad
 
 class SigmoidTensor(Tensor):
     def __init__(self, x):
@@ -156,26 +198,23 @@ class SigmoidTensor(Tensor):
         super().__init__(data)
         self._x = x
 
-    def backward(self, grad=None):
-        if grad is None:
-            grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
         x_grad = grad * self.data * (1 - self.data)
         assert x_grad.shape == self._x.data.shape
 
-        self._x.backward(x_grad)
+        self._x.grad = self._x.grad + x_grad
+
 class MatMulTensor(Tensor):
     def __init__(self, x, y):
         super().__init__(x.data @ y.data)
         self._x = x
         self._y = y
 
-    def backward(self, grad=None):
-        if grad is None:
-            grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
-        grad = np.asarray(grad)
-        
         x_grad = grad @ self._y.data.T
         y_grad = self._x.data.T @ grad
 
@@ -185,9 +224,8 @@ class MatMulTensor(Tensor):
         assert (
             y_grad.shape == self._y.data.shape
         ), f"y_grad shape mismatch: {y_grad.shape} != {self._y.data.shape}"
-        # print("Backward of matmul",self.data,x_grad,y_grad)
-        self._x.backward(x_grad)
-        self._y.backward(y_grad)
+        self._x.grad = self._x.grad + x_grad
+        self._y.grad = self._y.grad + y_grad
 
 
 class PosTensor(Tensor):
@@ -195,14 +233,12 @@ class PosTensor(Tensor):
         super().__init__(x.data)
         self._x = x
 
-    def backward(self, grad=None):
-        if grad is None:
-            grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
         x_grad = grad
-        assert x_grad.shape == self._x.shape
-        # print("Backward of positive", self.data, x_grad)
-        self._x.backward(x_grad)
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
 
 
 class NegTensor(Tensor):
@@ -210,14 +246,12 @@ class NegTensor(Tensor):
         super().__init__(-x.data)
         self._x = x
 
-    def backward(self, grad=None):
-        if grad is None:
-            grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
         x_grad = -grad
-        assert x_grad.shape == self._x.shape
-        print("Backward of negative", self.data, x_grad)
-        self._x.backward(x_grad)
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
 
 
 class PowTensor(Tensor):
@@ -226,9 +260,8 @@ class PowTensor(Tensor):
         self._x = x
         self.power = power
 
-    def backward(self, grad=None):
-        if grad is None:
-            grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
         assert grad.shape == self.data.shape
 
@@ -237,8 +270,7 @@ class PowTensor(Tensor):
         x_grad *= grad
 
         assert x_grad.shape == self._x.data.shape
-        # print("Backward of power", self.data, x_grad)
-        self._x.backward(x_grad)
+        self._x.grad = self._x.grad + x_grad
 
 
 class AddTensor(Tensor):
@@ -248,17 +280,15 @@ class AddTensor(Tensor):
         self._x = x
         self._y = y
 
-    def backward(self, grad=None):
-        if grad is None:
-            grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
         x_grad = grad
         y_grad = grad
         assert x_grad.shape == self._x.data.shape
         assert y_grad.shape == self._y.data.shape
-        # print("Backward of add", self.data, x_grad,y_grad)
-        self._x.backward(x_grad)
-        self._y.backward(y_grad)
+        self._x.grad = self._x.grad + x_grad
+        self._y.grad = self._y.grad + y_grad
 
 
 class SubtractTensor(Tensor):
@@ -268,18 +298,15 @@ class SubtractTensor(Tensor):
         self._x = x
         self._y = y
 
-    def backward(self, grad=None):
-        # print("Backward of subtract")
-        if grad is None:
-            grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
         x_grad = grad
         y_grad = grad
         assert x_grad.shape == self._x.data.shape
         assert y_grad.shape == self._y.data.shape
-        # print("Backward of subtract", self.data, x_grad,y_grad)
-        self._x.backward(grad)
-        self._y.backward(-grad)
+        self._x.grad = self._x.grad + x_grad
+        self._y.grad = self._y.grad - y_grad
 
 
 class ScaleTensor(Tensor):
@@ -288,15 +315,13 @@ class ScaleTensor(Tensor):
         self._x = x
         self._scale = scale
 
-    def backward(self, grad=None):
-        if grad is None:
-            grad = np.ones_like(self.data)
+    def _local_backward(self):
+        grad = self.grad
 
         assert grad.shape == self.data.shape
         output_grad = grad * self._scale
         assert output_grad.shape == self._x.data.shape
-        # print("Backward of scale", self.data, output_grad)
-        self._x.backward(output_grad)
+        self._x.grad = self._x.grad + output_grad
 
 
 class MeanTensor(Tensor):
@@ -310,12 +335,84 @@ class MeanTensor(Tensor):
         else:
             self._axis_size = self._x.data.shape[self._axis]
 
-    def backward(self, grad=None):
-        if grad is None:
-            grad = np.ones_like(self.data)
-        grad = np.asarray(grad)        
+    def _local_backward(self):
+        grad = self.grad
         assert grad.shape == self.data.shape
-        output_grad = np.broadcast_to(grad/self._axis_size, self._x.data.shape)
+        output_grad = np.broadcast_to(grad / self._axis_size, self._x.data.shape)
         assert output_grad.shape == self._x.data.shape
-        # print("Backward of mean", self.data, output_grad)
-        self._x.backward(output_grad)
+        self._x.grad = self._x.grad + output_grad
+
+
+class ReshapeTensor(Tensor):
+    def __init__(self, x, shape):
+        super().__init__(x.data.reshape(shape))
+        self._x = x
+        self._orig_shape = x.data.shape
+
+    def _local_backward(self):
+        x_grad = self.grad.reshape(self._orig_shape)
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
+
+
+class Conv2DTensor(Tensor):
+    """
+    2D cross-correlation (PyTorch/TF conv2d convention, no kernel flip).
+    x:      (B, C_in, H, W)
+    weight: (C_out, C_in, kh, kw)
+    bias:   (C_out,)
+    """
+    def __init__(self, x, weight, bias, stride=1):
+        B, C_in, H, W = x.data.shape
+        C_out, _, kh, kw = weight.data.shape
+        s = stride
+
+        H_out = (H - kh) // s + 1
+        W_out = (W - kw) // s + 1
+
+        out = np.zeros((B, C_out, H_out, W_out))
+        x_np, w_np, b_np = x.data, weight.data, bias.data
+
+        for b in range(B):
+            for oc in range(C_out):
+                for i in range(H_out):
+                    for j in range(W_out):
+                        hs, ws = i * s, j * s
+                        region = x_np[b, :, hs:hs + kh, ws:ws + kw]
+                        out[b, oc, i, j] = np.sum(region * w_np[oc]) + b_np[oc]
+
+        super().__init__(out)
+        self._x = x
+        self._weight = weight
+        self._bias = bias
+        self._stride = s
+        self._kernel_size = (kh, kw)
+
+    def _local_backward(self):
+        grad = self.grad
+        x_np = self._x.data
+        w_np = self._weight.data
+        s = self._stride
+        kh, kw = self._kernel_size
+        B, C_out, H_out, W_out = grad.shape
+
+        dx = np.zeros_like(x_np)
+        dw = np.zeros_like(w_np)
+        db = np.zeros_like(self._bias.data)
+
+        for b in range(B):
+            for oc in range(C_out):
+                for i in range(H_out):
+                    for j in range(W_out):
+                        g = grad[b, oc, i, j]
+                        hs, ws = i * s, j * s
+                        dw[oc] += g * x_np[b, :, hs:hs + kh, ws:ws + kw]
+                        dx[b, :, hs:hs + kh, ws:ws + kw] += g * w_np[oc]
+                        db[oc] += g
+
+        assert dx.shape == self._x.data.shape
+        assert dw.shape == self._weight.data.shape
+        assert db.shape == self._bias.data.shape
+        self._x.grad = self._x.grad + dx
+        self._weight.grad = self._weight.grad + dw
+        self._bias.grad = self._bias.grad + db

@@ -5,7 +5,7 @@ from tqdm import tqdm
 import matplotlib.pyplot as plt
 
 from nanotorch.tensor import Tensor
-from nanotorch.nn import LinearLayer, MSELoss, RNNLayer, EarlyStopping, BaseModel
+from nanotorch.nn import LinearLayer, MSELoss, RNNLayer, LSTMLayer, EarlyStopping, BaseModel
 from nanotorch.optimizer import (
     SGDOptimizer,
     SGDMomentumOptimizer,
@@ -47,9 +47,34 @@ class RNNModel(BaseModel):
     def __call__(self, x):
         return self.forward(x)
 
-# Training function 
+
+# -------------------------------
+# LSTM Model
+# -------------------------------
+class LSTMModel(BaseModel):
+    def __init__(self, input_size, hidden_size, output_size):
+        super().__init__()
+        self.lstm = LSTMLayer(input_size, hidden_size)
+        self.fc = LinearLayer(hidden_size, output_size)
+        self.hidden_size = hidden_size
+
+    def forward(self, x):
+        batch_size, seq_len, _ = x.shape()
+        hidden = Tensor(np.zeros((batch_size, self.hidden_size)))
+        cell = Tensor(np.zeros((batch_size, self.hidden_size)))
+
+        for t in range(seq_len):
+            hidden, cell = self.lstm(x[:, t, :], hidden, cell)
+
+        return self.fc(hidden)
+
+    def __call__(self, x):
+        return self.forward(x)
+
+# Training function
 
 def train_model(
+    model_name="rnn",
     optimizer_name="sgd",
     lr=1e-3,
     momentum=0.9,
@@ -77,18 +102,30 @@ def train_model(
     temps = df["Temperature"].values.reshape(-1, 1)
 
     # Normalize
-    temps = (temps - temps.min()) / (temps.max() - temps.min())
+    temp_min, temp_max = temps.min(), temps.max()
+    temps = (temps - temp_min) / (temp_max - temp_min)
 
     split = int(len(temps) * 0.8)
     train_data = temps[:split]
+    test_data = temps[split:]
 
     X_train, y_train = create_sequences(train_data, seq_len)
+    X_test, y_test = create_sequences(test_data, seq_len)
     # Model
-    model = RNNModel(
-        input_size=1,
-        hidden_size=hidden_size,
-        output_size=1
-    )
+    if model_name == "rnn":
+        model = RNNModel(
+            input_size=1,
+            hidden_size=hidden_size,
+            output_size=1
+        )
+    elif model_name == "lstm":
+        model = LSTMModel(
+            input_size=1,
+            hidden_size=hidden_size,
+            output_size=1
+        )
+    else:
+        raise ValueError("Unsupported model")
     # Optimizer
     if optimizer_name == "sgd":
         optimizer = SGDOptimizer(model.parameters(), lr=lr)
@@ -155,7 +192,13 @@ def train_model(
             optimizer.step()
 
             epoch_loss += loss.data
-            pbar.set_postfix(loss=f"{loss.data:.6f}")
+            # refresh=False: set_postfix() defaults to forcing an immediate
+            # redraw on every call. Called once per batch, that bypasses
+            # tqdm's normal throttling and floods the notebook frontend with
+            # a repaint per batch -- cheap in a terminal, expensive over a
+            # live Jupyter comm channel. Let the iterator's own throttled
+            # refresh (mininterval) drive the redraw cadence instead.
+            pbar.set_postfix(loss=f"{loss.data:.6f}", refresh=False)
 
         avg_loss = epoch_loss / num_batches
         epoch_losses.append(avg_loss)
@@ -166,13 +209,22 @@ def train_model(
             print("Early stopping triggered")
             break
 
-    return epoch_losses
+    return {
+        "model": model,
+        "losses": epoch_losses,
+        "temp_min": float(temp_min),
+        "temp_max": float(temp_max),
+        "X_test": X_test,
+        "y_test": y_test,
+    }
 
 # Main (CLI)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Nanotorch RNN Trainer")
 
+    parser.add_argument("--model", type=str, default="rnn",
+                        choices=["rnn", "lstm"])
     parser.add_argument("--optimizer", type=str, default="sgd",
                         choices=["sgd", "momentum", "rmsprop", "adam", "adagrad"])
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -191,7 +243,8 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    epoch_losses = train_model(
+    result = train_model(
+        model_name=args.model,
         optimizer_name=args.optimizer,
         lr=args.lr,
         momentum=args.momentum,
@@ -207,3 +260,4 @@ if __name__ == "__main__":
         patience=args.patience,
         min_delta=args.min_delta
     )
+    epoch_losses = result["losses"]

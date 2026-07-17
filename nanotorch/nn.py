@@ -1,4 +1,4 @@
-from .tensor import Tensor
+from .tensor import Tensor, Conv2DTensor
 import numpy as np
 from abc import ABC, abstractmethod
 
@@ -38,8 +38,15 @@ class LinearLayer(BaseLayer):
     def __init__(self, input_size, output_size):
         self.input_size = input_size
         self.output_size = output_size
-        self.weight = Tensor(np.random.rand(input_size, output_size))
-        self.bias = Tensor(np.random.randn(1, output_size))
+        # He/Kaiming init: zero-centered and scaled by fan-in, matches the
+        # ReLU activations most models here stack this layer with. The
+        # previous np.random.rand(...) was uniform on [0, 1) with no
+        # scaling -- all-positive, unscaled weights bias every unit's
+        # pre-activation toward the same sign and magnitude regardless of
+        # input, which made deeper stacks (e.g. CNN's two LinearLayers)
+        # collapse to predicting the same output for every input.
+        self.weight = Tensor(np.random.randn(input_size, output_size) * np.sqrt(2.0 / input_size))
+        self.bias = Tensor(np.zeros((1, output_size)))
     
     def forward(self, x):
         return (x @ self.weight) + (Tensor(np.ones((x.shape()[0],1))) @ self.bias)
@@ -125,12 +132,58 @@ class RNNLayer(BaseLayer):
         self.bias_h = Tensor(np.zeros((hidden_size)))
     
     def forward(self, x, hidden_state):
-        out_1, out_2 = x @ self.weight_x, hidden_state @ self.weight_h 
+        out_1, out_2 = x @ self.weight_x, hidden_state @ self.weight_h
         for i in range(x.shape()[0]):
             out_1[i] = out_1[i] + self.bias_x
             out_2[i] = out_2[i] + self.bias_h
         return (out_1 + out_2).tanh()
-    
+
+
+class LSTMLayer(BaseLayer):
+    """
+    Vanilla LSTM (many-to-one)
+    Matches: nn.LSTM(batch_first=True) + last timestep
+    """
+    def __init__(self, input_size, hidden_size):
+        self.input_size = input_size
+        self.hidden_size = hidden_size
+
+        # Input gate
+        self.weight_xi = Tensor(np.random.randn(input_size, hidden_size) * 0.01)
+        self.weight_hi = Tensor(np.random.randn(hidden_size, hidden_size) * 0.01)
+        self.bias_i = Tensor(np.zeros((hidden_size)))
+
+        # Forget gate
+        self.weight_xf = Tensor(np.random.randn(input_size, hidden_size) * 0.01)
+        self.weight_hf = Tensor(np.random.randn(hidden_size, hidden_size) * 0.01)
+        self.bias_f = Tensor(np.zeros((hidden_size)))
+
+        # Candidate cell state
+        self.weight_xg = Tensor(np.random.randn(input_size, hidden_size) * 0.01)
+        self.weight_hg = Tensor(np.random.randn(hidden_size, hidden_size) * 0.01)
+        self.bias_g = Tensor(np.zeros((hidden_size)))
+
+        # Output gate
+        self.weight_xo = Tensor(np.random.randn(input_size, hidden_size) * 0.01)
+        self.weight_ho = Tensor(np.random.randn(hidden_size, hidden_size) * 0.01)
+        self.bias_o = Tensor(np.zeros((hidden_size)))
+
+    def _gate(self, x, hidden_state, weight_x, weight_h, bias):
+        out_1, out_2 = x @ weight_x, hidden_state @ weight_h
+        for i in range(x.shape()[0]):
+            out_1[i] = out_1[i] + bias
+        return out_1 + out_2
+
+    def forward(self, x, hidden_state, cell_state):
+        i_t = self._gate(x, hidden_state, self.weight_xi, self.weight_hi, self.bias_i).sigmoid()
+        f_t = self._gate(x, hidden_state, self.weight_xf, self.weight_hf, self.bias_f).sigmoid()
+        g_t = self._gate(x, hidden_state, self.weight_xg, self.weight_hg, self.bias_g).tanh()
+        o_t = self._gate(x, hidden_state, self.weight_xo, self.weight_ho, self.bias_o).sigmoid()
+
+        cell_state = (f_t * cell_state) + (i_t * g_t)
+        hidden_state = o_t * cell_state.tanh()
+
+        return hidden_state, cell_state
 
 
 class Conv2DLayer(BaseLayer):
@@ -159,29 +212,7 @@ class Conv2DLayer(BaseLayer):
         self.bias = Tensor(np.zeros(out_channels))
 
     def forward(self, x):
-        B, C, H, W = x.shape()
-        kh, kw = self.kernel_size
-        s = self.stride
-
-        H_out = (H - kh) // s + 1
-        W_out = (W - kw) // s + 1
-
-        out = np.zeros((B, self.out_channels, H_out, W_out))
-
-        x_np = x.data
-        w_np = self.weight.data
-        b_np = self.bias.data
-
-        for b in range(B):
-            for oc in range(self.out_channels):
-                for i in range(H_out):
-                    for j in range(W_out):
-                        h_start = i * s
-                        w_start = j * s
-                        region = x_np[b, :, h_start:h_start+kh, w_start:w_start+kw]
-                        out[b, oc, i, j] = np.sum(region * w_np[oc]) + b_np[oc]
-
-        return Tensor(out)
+        return Conv2DTensor(x, self.weight, self.bias, stride=self.stride)
 
 class BaseModel(ABC):
     def __init__(self):
