@@ -17,7 +17,7 @@ The goal is to **learn**:
     - ✅ Linear Layer
     - ✅ Vanilla Recurrent (RNN) Layer
     - ✅ LSTM Layer
-    - ⬜ GRU Layer
+    - ✅ GRU Layer
     - ✅ Convolutional (CNN) Layer
     - ⬜ Transformer-based Layer
 
