@@ -186,6 +186,53 @@ class LSTMLayer(BaseLayer):
         return hidden_state, cell_state
 
 
+class GRULayer(BaseLayer):
+    """
+    Vanilla GRU (many-to-one)
+    Matches: nn.GRU(batch_first=True) + last timestep
+    """
+    def __init__(self, input_size, hidden_size):
+        self.input_size = input_size
+        self.hidden_size = hidden_size
+
+        # Reset gate
+        self.weight_xr = Tensor(np.random.randn(input_size, hidden_size) * 0.01)
+        self.weight_hr = Tensor(np.random.randn(hidden_size, hidden_size) * 0.01)
+        self.bias_r = Tensor(np.zeros((hidden_size)))
+
+        # Update gate
+        self.weight_xz = Tensor(np.random.randn(input_size, hidden_size) * 0.01)
+        self.weight_hz = Tensor(np.random.randn(hidden_size, hidden_size) * 0.01)
+        self.bias_z = Tensor(np.zeros((hidden_size)))
+
+        # Candidate hidden state
+        self.weight_xn = Tensor(np.random.randn(input_size, hidden_size) * 0.01)
+        self.weight_hn = Tensor(np.random.randn(hidden_size, hidden_size) * 0.01)
+        self.bias_n = Tensor(np.zeros((hidden_size)))
+
+    def _gate(self, x, hidden_state, weight_x, weight_h, bias):
+        out_1, out_2 = x @ weight_x, hidden_state @ weight_h
+        for i in range(x.shape()[0]):
+            out_1[i] = out_1[i] + bias
+        return out_1 + out_2
+
+    def forward(self, x, hidden_state):
+        r_t = self._gate(x, hidden_state, self.weight_xr, self.weight_hr, self.bias_r).sigmoid()
+        z_t = self._gate(x, hidden_state, self.weight_xz, self.weight_hz, self.bias_z).sigmoid()
+
+        x_n = x @ self.weight_xn
+        for i in range(x.shape()[0]):
+            x_n[i] = x_n[i] + self.bias_n
+        h_n = hidden_state @ self.weight_hn
+
+        n_t = (x_n + r_t * h_n).tanh()
+
+        # (1 - z_t) * n_t + z_t * hidden_state, rewritten without a scalar
+        # constant since Tensor has no scalar add/sub -- algebraically
+        # identical: n_t + z_t * (hidden_state - n_t).
+        return n_t + z_t * (hidden_state - n_t)
+
+
 class Conv2DLayer(BaseLayer):
     """
     2D Convolution Layer (with stride)

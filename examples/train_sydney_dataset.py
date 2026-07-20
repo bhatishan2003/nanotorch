@@ -5,7 +5,7 @@ from tqdm import tqdm
 import matplotlib.pyplot as plt
 
 from nanotorch.tensor import Tensor
-from nanotorch.nn import LinearLayer, MSELoss, RNNLayer, LSTMLayer, EarlyStopping, BaseModel
+from nanotorch.nn import LinearLayer, MSELoss, RNNLayer, LSTMLayer, GRULayer, EarlyStopping, BaseModel
 from nanotorch.optimizer import (
     SGDOptimizer,
     SGDMomentumOptimizer,
@@ -71,6 +71,29 @@ class LSTMModel(BaseModel):
     def __call__(self, x):
         return self.forward(x)
 
+
+# -------------------------------
+# GRU Model
+# -------------------------------
+class GRUModel(BaseModel):
+    def __init__(self, input_size, hidden_size, output_size):
+        super().__init__()
+        self.gru = GRULayer(input_size, hidden_size)
+        self.fc = LinearLayer(hidden_size, output_size)
+        self.hidden_size = hidden_size
+
+    def forward(self, x):
+        batch_size, seq_len, _ = x.shape()
+        hidden = Tensor(np.zeros((batch_size, self.hidden_size)))
+
+        for t in range(seq_len):
+            hidden = self.gru(x[:, t, :], hidden)
+
+        return self.fc(hidden)
+
+    def __call__(self, x):
+        return self.forward(x)
+
 # Training function
 
 def train_model(
@@ -120,6 +143,12 @@ def train_model(
         )
     elif model_name == "lstm":
         model = LSTMModel(
+            input_size=1,
+            hidden_size=hidden_size,
+            output_size=1
+        )
+    elif model_name == "gru":
+        model = GRUModel(
             input_size=1,
             hidden_size=hidden_size,
             output_size=1
@@ -224,7 +253,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Nanotorch RNN Trainer")
 
     parser.add_argument("--model", type=str, default="rnn",
-                        choices=["rnn", "lstm"])
+                        choices=["rnn", "lstm", "gru"])
     parser.add_argument("--optimizer", type=str, default="sgd",
                         choices=["sgd", "momentum", "rmsprop", "adam", "adagrad"])
     parser.add_argument("--lr", type=float, default=1e-3)
