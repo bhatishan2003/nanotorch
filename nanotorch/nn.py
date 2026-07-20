@@ -1,4 +1,4 @@
-from .tensor import Tensor, Conv2DTensor
+from .tensor import Tensor, Conv2DTensor, HuberTensor
 import numpy as np
 from abc import ABC, abstractmethod
 
@@ -86,6 +86,39 @@ class L1Loss:
     
     def forward(self, y_true, y_pred):
         return (y_true - y_pred).abs().mean()
+
+class CrossEntropyLoss:
+    """
+    Cross-entropy loss for multi-class classification.
+    y_true: one-hot encoded targets, same shape as y_pred
+    y_pred: raw logits (softmax applied internally)
+    """
+    def __init__(self):
+        pass
+
+    def __call__(self, y_true, y_pred):
+        return self.forward(y_true, y_pred)
+
+    def forward(self, y_true, y_pred):
+        log_probs = y_pred.log_softmax(axis=-1)
+        return -((y_true * log_probs).sum(axis=1).mean())
+
+
+class HuberLoss:
+    """
+    Smooth L1 / Huber loss: quadratic near zero, linear for large
+    residuals -- less sensitive to outliers than MSE while staying
+    differentiable at zero (unlike MAE).
+    """
+    def __init__(self, delta=1.0):
+        self.delta = delta
+
+    def __call__(self, y_true, y_pred):
+        return self.forward(y_true, y_pred)
+
+    def forward(self, y_true, y_pred):
+        return HuberTensor(y_true - y_pred, delta=self.delta).mean()
+
 
 class EarlyStopping:
     """

@@ -65,6 +65,12 @@ class Tensor:
     def mean(self, axis=None):
         return MeanTensor(self, axis=axis)
 
+    def sum(self, axis=None):
+        return SumTensor(self, axis=axis)
+
+    def log_softmax(self, axis=-1):
+        return LogSoftmaxTensor(self, axis=axis)
+
     def relu(self):
         return ReluTensor(self)
 
@@ -341,6 +347,71 @@ class MeanTensor(Tensor):
         output_grad = np.broadcast_to(grad / self._axis_size, self._x.data.shape)
         assert output_grad.shape == self._x.data.shape
         self._x.grad = self._x.grad + output_grad
+
+
+class SumTensor(Tensor):
+    def __init__(self, x, axis=None):
+        super().__init__(np.sum(x.data, axis=axis))
+        self._x = x
+        self._axis = axis
+
+    def _local_backward(self):
+        grad = self.grad
+        if self._axis is None:
+            output_grad = np.ones_like(self._x.data) * grad
+        else:
+            output_grad = np.broadcast_to(
+                np.expand_dims(grad, axis=self._axis), self._x.data.shape
+            )
+        assert output_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + output_grad
+
+
+class LogSoftmaxTensor(Tensor):
+    """
+    Numerically stable log-softmax: shifts by the row max before
+    exponentiating so exp() never sees large positive logits.
+    """
+    def __init__(self, x, axis=-1):
+        shifted = x.data - np.max(x.data, axis=axis, keepdims=True)
+        log_sum_exp = np.log(np.sum(np.exp(shifted), axis=axis, keepdims=True))
+        data = shifted - log_sum_exp
+        super().__init__(data)
+        self._x = x
+        self._axis = axis
+
+    def _local_backward(self):
+        grad = self.grad
+        softmax = np.exp(self.data)
+        grad_sum = np.sum(grad, axis=self._axis, keepdims=True)
+        x_grad = grad - softmax * grad_sum
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
+
+
+class HuberTensor(Tensor):
+    """
+    Elementwise Huber (smooth L1): quadratic for |x| <= delta,
+    linear beyond -- keeps large-residual gradients bounded like MAE
+    while staying differentiable (unlike MAE) near zero.
+    """
+    def __init__(self, x, delta=1.0):
+        abs_x = np.abs(x.data)
+        quadratic = 0.5 * x.data ** 2
+        linear = delta * (abs_x - 0.5 * delta)
+        data = np.where(abs_x <= delta, quadratic, linear)
+        super().__init__(data)
+        self._x = x
+        self._delta = delta
+
+    def _local_backward(self):
+        grad = self.grad
+        x_data = self._x.data
+        delta = self._delta
+        local_grad = np.where(np.abs(x_data) <= delta, x_data, delta * np.sign(x_data))
+        x_grad = grad * local_grad
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
 
 
 class ReshapeTensor(Tensor):
