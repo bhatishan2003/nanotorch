@@ -30,8 +30,8 @@ The goal is to **learn**:
 - **Loss Functions**
     - ✅ Mean Squared Error (MSE) Loss
     - ✅ Mean Absolute Error (MAE)
-    - ⬜ Cross-Entropy Loss
-    - ⬜ Huber Loss
+    - ✅ Cross-Entropy Loss
+    - ✅ Huber Loss
 
 - **Training Utilities**
     - ⬜ Learning Rate Scheduler
