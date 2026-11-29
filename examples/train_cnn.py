@@ -32,7 +32,7 @@ class CNNModel(BaseModel):
         x = self.conv1(x).relu()
 
         # Flatten (differentiable reshape, keeps conv1 wired into the graph)
-        B = x.shape()[0]
+        B = x.shape[0]
         x = x.reshape(B, -1)
 
         x = self.fc1(x).relu()

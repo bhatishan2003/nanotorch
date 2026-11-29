@@ -49,7 +49,7 @@ class LinearLayer(BaseLayer):
         self.bias = Tensor(np.zeros((1, output_size)))
     
     def forward(self, x):
-        return (x @ self.weight) + (Tensor(np.ones((x.shape()[0],1))) @ self.bias)
+        return (x @ self.weight) + (Tensor(np.ones((x.shape[0],1))) @ self.bias)
 
 
 class MSELoss:
@@ -166,7 +166,7 @@ class RNNLayer(BaseLayer):
     
     def forward(self, x, hidden_state):
         out_1, out_2 = x @ self.weight_x, hidden_state @ self.weight_h
-        for i in range(x.shape()[0]):
+        for i in range(x.shape[0]):
             out_1[i] = out_1[i] + self.bias_x
             out_2[i] = out_2[i] + self.bias_h
         return (out_1 + out_2).tanh()
@@ -203,7 +203,7 @@ class LSTMLayer(BaseLayer):
 
     def _gate(self, x, hidden_state, weight_x, weight_h, bias):
         out_1, out_2 = x @ weight_x, hidden_state @ weight_h
-        for i in range(x.shape()[0]):
+        for i in range(x.shape[0]):
             out_1[i] = out_1[i] + bias
         return out_1 + out_2
 
@@ -245,7 +245,7 @@ class GRULayer(BaseLayer):
 
     def _gate(self, x, hidden_state, weight_x, weight_h, bias):
         out_1, out_2 = x @ weight_x, hidden_state @ weight_h
-        for i in range(x.shape()[0]):
+        for i in range(x.shape[0]):
             out_1[i] = out_1[i] + bias
         return out_1 + out_2
 
@@ -254,7 +254,7 @@ class GRULayer(BaseLayer):
         z_t = self._gate(x, hidden_state, self.weight_xz, self.weight_hz, self.bias_z).sigmoid()
 
         x_n = x @ self.weight_xn
-        for i in range(x.shape()[0]):
+        for i in range(x.shape[0]):
             x_n[i] = x_n[i] + self.bias_n
         h_n = hidden_state @ self.weight_hn
 

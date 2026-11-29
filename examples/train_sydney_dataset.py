@@ -36,7 +36,7 @@ class RNNModel(BaseModel):
         self.hidden_size = hidden_size
 
     def forward(self, x):
-        batch_size, seq_len, _ = x.shape()
+        batch_size, seq_len, _ = x.shape
         hidden = Tensor(np.zeros((batch_size, self.hidden_size)))
 
         for t in range(seq_len):
@@ -59,7 +59,7 @@ class LSTMModel(BaseModel):
         self.hidden_size = hidden_size
 
     def forward(self, x):
-        batch_size, seq_len, _ = x.shape()
+        batch_size, seq_len, _ = x.shape
         hidden = Tensor(np.zeros((batch_size, self.hidden_size)))
         cell = Tensor(np.zeros((batch_size, self.hidden_size)))
 
@@ -83,7 +83,7 @@ class GRUModel(BaseModel):
         self.hidden_size = hidden_size
 
     def forward(self, x):
-        batch_size, seq_len, _ = x.shape()
+        batch_size, seq_len, _ = x.shape
         hidden = Tensor(np.zeros((batch_size, self.hidden_size)))
 
         for t in range(seq_len):

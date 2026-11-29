@@ -1,12 +1,92 @@
 import numpy as np
 
+
+_GRAD_ENABLED = True
+
+
+class no_grad:
+    """Context manager that disables graph construction."""
+
+    def __enter__(self):
+        global _GRAD_ENABLED
+        self._previous = _GRAD_ENABLED
+        _GRAD_ENABLED = False
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        global _GRAD_ENABLED
+        _GRAD_ENABLED = self._previous
+        return False
+
+
+def is_grad_enabled():
+    return _GRAD_ENABLED
+
+
+def _as_tensor(value):
+    if isinstance(value, Tensor):
+        return value
+    if isinstance(value, (int, float, np.number, np.ndarray, list, tuple)):
+        return Tensor(np.asarray(value, dtype=np.float64), requires_grad=False)
+    raise TypeError(f"Cannot interpret {type(value).__name__} as a Tensor")
+
+
+def _tracking(*tensors):
+    if not _GRAD_ENABLED:
+        return False
+    return any(isinstance(t, Tensor) and t.requires_grad for t in tensors)
+
+
+def _unbroadcast(grad, shape):
+    grad = np.asarray(grad)
+    if grad.shape == shape:
+        return grad
+    while grad.ndim > len(shape):
+        grad = grad.sum(axis=0)
+    for axis, size in enumerate(shape):
+        if size == 1 and grad.shape[axis] != 1:
+            grad = grad.sum(axis=axis, keepdims=True)
+    return grad.reshape(shape)
+
+
+def _normalize_axis(axis, ndim):
+    if axis is None:
+        return None
+    if isinstance(axis, (int, np.integer)):
+        return (int(axis) % ndim,)
+    return tuple(int(a) % ndim for a in axis)
+
+
+def _expand_grad(grad, axes, keepdims, target_shape):
+    grad = np.asarray(grad)
+    if axes is None:
+        return np.broadcast_to(grad, target_shape)
+    if not keepdims:
+        for axis in sorted(axes):
+            grad = np.expand_dims(grad, axis=axis)
+    return np.broadcast_to(grad, target_shape)
+
+
 class Tensor:
-    def __init__(self, data):
-        self.data = data
+    def __init__(self, data, requires_grad=True):
+        if isinstance(data, Tensor):
+            requires_grad = requires_grad and data.requires_grad
+            data = data.data
+        self.data = np.asarray(data)
         self.grad = None
+        self.requires_grad = requires_grad
+
+    @property
+    def shape(self):
+        return self.data.shape
+
+    def __len__(self):
+        return len(self.data)
 
     def __getitem__(self, idx):
-        return Tensor(self.data[idx])
+        if not _tracking(self):
+            return Tensor(self.data[idx], requires_grad=False)
+        return GetItemTensor(self, idx)
 
     def __setitem__(self, idx, value):
         if isinstance(value, Tensor):
@@ -14,26 +94,48 @@ class Tensor:
         else:
             self.data[idx] = value
 
-
     def __add__(self, other):
+        other = _as_tensor(other)
+        if not _tracking(self, other):
+            return Tensor(self.data + other.data, requires_grad=False)
         return AddTensor(self, other)
 
+    def __radd__(self, other):
+        return _as_tensor(other).__add__(self)
+
     def __sub__(self, other):
+        other = _as_tensor(other)
+        if not _tracking(self, other):
+            return Tensor(self.data - other.data, requires_grad=False)
         return SubtractTensor(self, other)
 
+    def __rsub__(self, other):
+        return _as_tensor(other).__sub__(self)
+
     def __mul__(self, other):
-        if isinstance(other, Tensor):
-            return MulTensor(self, other)
-        elif isinstance(other, (int, float)):
+        if isinstance(other, (int, float, np.number)):
+            if not _tracking(self):
+                return Tensor(self.data * other, requires_grad=False)
             return ScaleTensor(self, other)
-        else:
-            raise NotImplementedError()
+        other = _as_tensor(other)
+        if not _tracking(self, other):
+            return Tensor(self.data * other.data, requires_grad=False)
+        return MulTensor(self, other)
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
 
     def __floordiv__(self, other):
         raise NotImplementedError()
 
     def __truediv__(self, other):
-        raise NotImplementedError()
+        other = _as_tensor(other)
+        if not _tracking(self, other):
+            return Tensor(self.data / other.data, requires_grad=False)
+        return DivTensor(self, other)
+
+    def __rtruediv__(self, other):
+        return _as_tensor(other).__truediv__(self)
 
     def __mod__(self, other):
         raise NotImplementedError()
@@ -42,84 +144,164 @@ class Tensor:
         raise NotImplementedError()
 
     def __pow__(self, power):
+        if not _tracking(self):
+            return Tensor(np.power(self.data, power), requires_grad=False)
         return PowTensor(self, power)
 
     def __neg__(self):
+        if not _tracking(self):
+            return Tensor(-self.data, requires_grad=False)
         return NegTensor(self)
 
     def __pos__(self):
+        if not _tracking(self):
+            return Tensor(self.data, requires_grad=False)
         return PosTensor(self)
 
     def __matmul__(self, other):
+        other = _as_tensor(other)
+        if not _tracking(self, other):
+            return Tensor(self.data @ other.data, requires_grad=False)
         return MatMulTensor(self, other)
 
     def __str__(self):
         return str(self.data)
 
-    def shape(self):
-        return self.data.shape
-
     def zero_grad(self):
         self.grad = np.zeros_like(self.data)
 
-    def mean(self, axis=None):
-        return MeanTensor(self, axis=axis)
+    def detach(self):
+        return Tensor(self.data, requires_grad=False)
 
-    def sum(self, axis=None):
-        return SumTensor(self, axis=axis)
+    def mean(self, axis=None, keepdims=False):
+        if not _tracking(self):
+            return Tensor(np.mean(self.data, axis=axis, keepdims=keepdims), requires_grad=False)
+        return MeanTensor(self, axis=axis, keepdims=keepdims)
+
+    def sum(self, axis=None, keepdims=False):
+        if not _tracking(self):
+            return Tensor(np.sum(self.data, axis=axis, keepdims=keepdims), requires_grad=False)
+        return SumTensor(self, axis=axis, keepdims=keepdims)
+
+    def max(self, axis=None, keepdims=False):
+        if not _tracking(self):
+            return Tensor(np.max(self.data, axis=axis, keepdims=keepdims), requires_grad=False)
+        return MaxTensor(self, axis=axis, keepdims=keepdims)
+
+    def min(self, axis=None, keepdims=False):
+        if not _tracking(self):
+            return Tensor(np.min(self.data, axis=axis, keepdims=keepdims), requires_grad=False)
+        return MinTensor(self, axis=axis, keepdims=keepdims)
+
+    def argmax(self, axis=None):
+        return Tensor(np.argmax(self.data, axis=axis), requires_grad=False)
+
+    def maximum(self, other):
+        other = _as_tensor(other)
+        if not _tracking(self, other):
+            return Tensor(np.maximum(self.data, other.data), requires_grad=False)
+        return MaximumTensor(self, other)
+
+    def minimum(self, other):
+        other = _as_tensor(other)
+        if not _tracking(self, other):
+            return Tensor(np.minimum(self.data, other.data), requires_grad=False)
+        return MinimumTensor(self, other)
+
+    def where(self, condition, other):
+        other = _as_tensor(other)
+        cond = condition.data if isinstance(condition, Tensor) else np.asarray(condition)
+        if not _tracking(self, other):
+            return Tensor(np.where(cond, self.data, other.data), requires_grad=False)
+        return WhereTensor(self, cond, other)
 
     def log_softmax(self, axis=-1):
+        if not _tracking(self):
+            shifted = self.data - np.max(self.data, axis=axis, keepdims=True)
+            log_sum_exp = np.log(np.sum(np.exp(shifted), axis=axis, keepdims=True))
+            return Tensor(shifted - log_sum_exp, requires_grad=False)
         return LogSoftmaxTensor(self, axis=axis)
 
     def relu(self):
+        if not _tracking(self):
+            return Tensor(np.maximum(self.data, 0), requires_grad=False)
         return ReluTensor(self)
 
     def tanh(self):
+        if not _tracking(self):
+            return Tensor(np.tanh(self.data), requires_grad=False)
         return TanhTensor(self)
 
     def sigmoid(self):
+        if not _tracking(self):
+            return Tensor(1 / (1 + np.exp(-self.data)), requires_grad=False)
         return SigmoidTensor(self)
 
     def abs(self):
+        if not _tracking(self):
+            return Tensor(np.abs(self.data), requires_grad=False)
         return AbsTensor(self)
+
+    def exp(self):
+        if not _tracking(self):
+            return Tensor(np.exp(self.data), requires_grad=False)
+        return ExpTensor(self)
+
+    def log(self):
+        if not _tracking(self):
+            return Tensor(np.log(self.data), requires_grad=False)
+        return LogTensor(self)
+
+    def sqrt(self):
+        if not _tracking(self):
+            return Tensor(np.sqrt(self.data), requires_grad=False)
+        return SqrtTensor(self)
+
+    def clip(self, min=None, max=None):
+        if not _tracking(self):
+            return Tensor(np.clip(self.data, min, max), requires_grad=False)
+        return ClipTensor(self, min=min, max=max)
 
     def reshape(self, *shape):
         if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
             shape = tuple(shape[0])
+        if not _tracking(self):
+            return Tensor(self.data.reshape(shape), requires_grad=False)
         return ReshapeTensor(self, shape)
 
     def _parents(self):
-        """Direct graph dependencies (inputs) of this node, if any.
-        Generic over however many Tensor-valued attributes a node holds
-        (binary ops have two, e.g. Conv2DTensor has three: input/weight/bias)."""
+        """Direct graph dependencies (inputs) of this node, if any."""
         return [v for v in self.__dict__.values() if isinstance(v, Tensor)]
 
+    def _is_leaf(self):
+        return not self._parents()
+
     def _local_backward(self):
-        """Push self.grad (already fully accumulated) into direct parents.
-        Leaf tensors have no parents, so this is a no-op by default."""
+        """Push self.grad (already fully accumulated) into direct parents."""
         pass
 
-    def backward(self, grad=None):
-        """
-        Reverse-mode autograd entry point.
+    def backward(self, grad=None, retain_graph=False, create_graph=False):
+        if create_graph:
+            raise NotImplementedError(
+                "create_graph (higher-order gradients) is not supported"
+            )
+        if not self.requires_grad:
+            raise RuntimeError(
+                "cannot call backward on a tensor that does not require grad"
+            )
+        if getattr(self, "_graph_freed", False) and not retain_graph:
+            raise RuntimeError(
+                "Trying to backward through the graph a second time, but the "
+                "graph has already been freed. Specify retain_graph=True to "
+                "backward again."
+            )
 
-        Builds a single topological order of the graph reachable from this
-        node (each node visited exactly once, however many times it is
-        reused downstream), then walks it in reverse, accumulating
-        gradients into each node before it propagates them further.
-
-        This avoids re-walking shared subgraphs once per consumer, which is
-        what made backward() on architectures with heavy value reuse
-        (e.g. LSTM's hidden/cell state feeding four gates per timestep)
-        blow up combinatorially with sequence length.
-        """
         if grad is None:
             grad = np.ones_like(self.data)
+        if isinstance(grad, Tensor):
+            grad = grad.data
         grad = np.asarray(grad)
 
-        # Iterative post-order DFS: dependencies land in `topo` before the
-        # nodes that depend on them. Iterative (not recursive) so graph
-        # depth (e.g. long sequences) can't blow the Python call stack.
         topo = []
         visited = {id(self)}
         stack = [(self, iter(self._parents()))]
@@ -135,11 +317,34 @@ class Tensor:
                 stack.pop()
 
         for node in topo:
-            node.grad = np.zeros_like(node.data)
+            if node is self:
+                continue
+            if node._is_leaf():
+                if node.grad is None or not node.requires_grad:
+                    node.grad = np.zeros_like(node.data)
+            else:
+                node.grad = np.zeros_like(node.data)
         self.grad = grad
 
         for node in reversed(topo):
             node._local_backward()
+
+        if not retain_graph:
+            for node in topo:
+                if not node._is_leaf():
+                    node._graph_freed = True
+
+
+class GetItemTensor(Tensor):
+    def __init__(self, x, idx):
+        super().__init__(np.asarray(x.data[idx]))
+        self._x = x
+        self._idx = idx
+
+    def _local_backward(self):
+        x_grad = np.zeros_like(self._x.data)
+        np.add.at(x_grad, self._idx, self.grad)
+        self._x.grad = self._x.grad + x_grad
 
 
 class AbsTensor(Tensor):
@@ -148,28 +353,88 @@ class AbsTensor(Tensor):
         self._x = x
 
     def _local_backward(self):
-        grad = self.grad
-        x_grad = grad * np.sign(self._x.data)
-        assert x_grad.shape == self._x.shape()
+        x_grad = self.grad * np.sign(self._x.data)
+        assert x_grad.shape == self._x.data.shape
         self._x.grad = self._x.grad + x_grad
+
 
 class MulTensor(Tensor):
     def __init__(self, x, y):
-        assert x.shape() == y.shape()
         super().__init__(x.data * y.data)
         self._x = x
         self._y = y
 
     def _local_backward(self):
         grad = self.grad
-
-        x_grad = grad * self._y.data
-        y_grad = grad * self._x.data
-
-        assert x_grad.shape == self._x.shape()
-        assert y_grad.shape == self._y.shape()
+        x_grad = _unbroadcast(grad * self._y.data, self._x.data.shape)
+        y_grad = _unbroadcast(grad * self._x.data, self._y.data.shape)
         self._x.grad = self._x.grad + x_grad
         self._y.grad = self._y.grad + y_grad
+
+
+class DivTensor(Tensor):
+    def __init__(self, x, y):
+        super().__init__(x.data / y.data)
+        self._x = x
+        self._y = y
+
+    def _local_backward(self):
+        grad = self.grad
+        x_grad = _unbroadcast(grad / self._y.data, self._x.data.shape)
+        y_grad = _unbroadcast(
+            -grad * self._x.data / (self._y.data ** 2), self._y.data.shape
+        )
+        self._x.grad = self._x.grad + x_grad
+        self._y.grad = self._y.grad + y_grad
+
+
+class ExpTensor(Tensor):
+    def __init__(self, x):
+        super().__init__(np.exp(x.data))
+        self._x = x
+
+    def _local_backward(self):
+        self._x.grad = self._x.grad + self.grad * self.data
+
+
+class LogTensor(Tensor):
+    def __init__(self, x):
+        super().__init__(np.log(x.data))
+        self._x = x
+
+    def _local_backward(self):
+        x_grad = self.grad / self._x.data
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
+
+
+class SqrtTensor(Tensor):
+    def __init__(self, x):
+        super().__init__(np.sqrt(x.data))
+        self._x = x
+
+    def _local_backward(self):
+        x_grad = self.grad * 0.5 / self.data
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
+
+
+class ClipTensor(Tensor):
+    def __init__(self, x, min=None, max=None):
+        super().__init__(np.clip(x.data, min, max))
+        self._x = x
+        self._min = min
+        self._max = max
+
+    def _local_backward(self):
+        mask = np.ones_like(self._x.data, dtype=bool)
+        if self._min is not None:
+            mask &= self._x.data >= self._min
+        if self._max is not None:
+            mask &= self._x.data <= self._max
+        x_grad = self.grad * mask
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
 
 
 class ReluTensor(Tensor):
@@ -178,11 +443,10 @@ class ReluTensor(Tensor):
         self._x = x
 
     def _local_backward(self):
-        grad = self.grad
-
-        x_grad = grad * (self._x.data > 0).astype(float)
+        x_grad = self.grad * (self._x.data > 0).astype(float)
         assert x_grad.shape == self._x.data.shape
         self._x.grad = self._x.grad + x_grad
+
 
 class TanhTensor(Tensor):
     def __init__(self, x):
@@ -191,12 +455,10 @@ class TanhTensor(Tensor):
         self._x = x
 
     def _local_backward(self):
-        grad = self.grad
-
-        x_grad = grad * (1 - self.data ** 2)
+        x_grad = self.grad * (1 - self.data ** 2)
         assert x_grad.shape == self._x.data.shape
-
         self._x.grad = self._x.grad + x_grad
+
 
 class SigmoidTensor(Tensor):
     def __init__(self, x):
@@ -205,12 +467,10 @@ class SigmoidTensor(Tensor):
         self._x = x
 
     def _local_backward(self):
-        grad = self.grad
-
-        x_grad = grad * self.data * (1 - self.data)
+        x_grad = self.grad * self.data * (1 - self.data)
         assert x_grad.shape == self._x.data.shape
-
         self._x.grad = self._x.grad + x_grad
+
 
 class MatMulTensor(Tensor):
     def __init__(self, x, y):
@@ -220,10 +480,8 @@ class MatMulTensor(Tensor):
 
     def _local_backward(self):
         grad = self.grad
-
         x_grad = grad @ self._y.data.T
         y_grad = self._x.data.T @ grad
-
         assert (
             x_grad.shape == self._x.data.shape
         ), f"x_grad shape mismatch: {x_grad.shape} != {self._x.data.shape}"
@@ -240,9 +498,7 @@ class PosTensor(Tensor):
         self._x = x
 
     def _local_backward(self):
-        grad = self.grad
-
-        x_grad = grad
+        x_grad = self.grad
         assert x_grad.shape == self._x.data.shape
         self._x.grad = self._x.grad + x_grad
 
@@ -253,9 +509,7 @@ class NegTensor(Tensor):
         self._x = x
 
     def _local_backward(self):
-        grad = self.grad
-
-        x_grad = -grad
+        x_grad = -self.grad
         assert x_grad.shape == self._x.data.shape
         self._x.grad = self._x.grad + x_grad
 
@@ -268,51 +522,40 @@ class PowTensor(Tensor):
 
     def _local_backward(self):
         grad = self.grad
-
         assert grad.shape == self.data.shape
-
         x_grad = self._x.data ** (self.power - 1.0)
         x_grad *= self.power
         x_grad *= grad
-
         assert x_grad.shape == self._x.data.shape
         self._x.grad = self._x.grad + x_grad
 
 
 class AddTensor(Tensor):
     def __init__(self, x, y):
-       # assert x.shape() == y.shape()
         super().__init__(x.data + y.data)
         self._x = x
         self._y = y
 
     def _local_backward(self):
         grad = self.grad
-
-        x_grad = grad
-        y_grad = grad
-        assert x_grad.shape == self._x.data.shape
-        assert y_grad.shape == self._y.data.shape
+        x_grad = _unbroadcast(grad, self._x.data.shape)
+        y_grad = _unbroadcast(grad, self._y.data.shape)
         self._x.grad = self._x.grad + x_grad
         self._y.grad = self._y.grad + y_grad
 
 
 class SubtractTensor(Tensor):
     def __init__(self, x, y):
-        assert x.shape() == y.shape()
         super().__init__(x.data - y.data)
         self._x = x
         self._y = y
 
     def _local_backward(self):
         grad = self.grad
-
-        x_grad = grad
-        y_grad = grad
-        assert x_grad.shape == self._x.data.shape
-        assert y_grad.shape == self._y.data.shape
+        x_grad = _unbroadcast(grad, self._x.data.shape)
+        y_grad = _unbroadcast(-grad, self._y.data.shape)
         self._x.grad = self._x.grad + x_grad
-        self._y.grad = self._y.grad - y_grad
+        self._y.grad = self._y.grad + y_grad
 
 
 class ScaleTensor(Tensor):
@@ -323,7 +566,6 @@ class ScaleTensor(Tensor):
 
     def _local_backward(self):
         grad = self.grad
-
         assert grad.shape == self.data.shape
         output_grad = grad * self._scale
         assert output_grad.shape == self._x.data.shape
@@ -331,40 +573,153 @@ class ScaleTensor(Tensor):
 
 
 class MeanTensor(Tensor):
-    def __init__(self, x, axis=None):
-        # Initialize the base class with the mean along the specified axis
-        super().__init__(np.mean(x.data, axis=axis))
+    def __init__(self, x, axis=None, keepdims=False):
+        super().__init__(np.mean(x.data, axis=axis, keepdims=keepdims))
         self._x = x
         self._axis = axis
-        if self._axis is None:
-            self._axis_size = np.prod(self._x.data.shape)
+        self._keepdims = keepdims
+        self._axes = _normalize_axis(axis, x.data.ndim)
+        if self._axes is None:
+            self._count = x.data.size
         else:
-            self._axis_size = self._x.data.shape[self._axis]
+            self._count = int(np.prod([x.data.shape[a] for a in self._axes]))
 
     def _local_backward(self):
-        grad = self.grad
-        assert grad.shape == self.data.shape
-        output_grad = np.broadcast_to(grad / self._axis_size, self._x.data.shape)
-        assert output_grad.shape == self._x.data.shape
-        self._x.grad = self._x.grad + output_grad
+        grad = self.grad / self._count
+        if self._axes is None:
+            x_grad = np.broadcast_to(grad, self._x.data.shape)
+        else:
+            x_grad = _expand_grad(
+                grad, self._axes, self._keepdims, self._x.data.shape
+            )
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
 
 
 class SumTensor(Tensor):
-    def __init__(self, x, axis=None):
-        super().__init__(np.sum(x.data, axis=axis))
+    def __init__(self, x, axis=None, keepdims=False):
+        super().__init__(np.sum(x.data, axis=axis, keepdims=keepdims))
         self._x = x
         self._axis = axis
+        self._keepdims = keepdims
+        self._axes = _normalize_axis(axis, x.data.ndim)
 
     def _local_backward(self):
-        grad = self.grad
-        if self._axis is None:
-            output_grad = np.ones_like(self._x.data) * grad
+        if self._axes is None:
+            x_grad = np.broadcast_to(self.grad, self._x.data.shape)
         else:
-            output_grad = np.broadcast_to(
-                np.expand_dims(grad, axis=self._axis), self._x.data.shape
+            x_grad = _expand_grad(
+                self.grad, self._axes, self._keepdims, self._x.data.shape
             )
-        assert output_grad.shape == self._x.data.shape
-        self._x.grad = self._x.grad + output_grad
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
+
+
+class MaxTensor(Tensor):
+    def __init__(self, x, axis=None, keepdims=False):
+        super().__init__(np.max(x.data, axis=axis, keepdims=keepdims))
+        self._x = x
+        self._axis = axis
+        self._keepdims = keepdims
+        self._axes = _normalize_axis(axis, x.data.ndim)
+
+    def _local_backward(self):
+        x_data = self._x.data
+        if self._axes is None:
+            mask = x_data == np.max(x_data)
+            count = mask.sum()
+            grad = np.broadcast_to(self.grad, x_data.shape)
+        else:
+            max_values = np.max(x_data, axis=self._axes, keepdims=True)
+            mask = x_data == max_values
+            count = mask.sum(axis=self._axes, keepdims=True)
+            grad = _expand_grad(
+                self.grad, self._axes, self._keepdims, x_data.shape
+            )
+        x_grad = np.where(mask, grad / count, 0.0)
+        assert x_grad.shape == x_data.shape
+        self._x.grad = self._x.grad + x_grad
+
+
+class MinTensor(Tensor):
+    def __init__(self, x, axis=None, keepdims=False):
+        super().__init__(np.min(x.data, axis=axis, keepdims=keepdims))
+        self._x = x
+        self._axis = axis
+        self._keepdims = keepdims
+        self._axes = _normalize_axis(axis, x.data.ndim)
+
+    def _local_backward(self):
+        x_data = self._x.data
+        if self._axes is None:
+            mask = x_data == np.min(x_data)
+            count = mask.sum()
+            grad = np.broadcast_to(self.grad, x_data.shape)
+        else:
+            min_values = np.min(x_data, axis=self._axes, keepdims=True)
+            mask = x_data == min_values
+            count = mask.sum(axis=self._axes, keepdims=True)
+            grad = _expand_grad(
+                self.grad, self._axes, self._keepdims, x_data.shape
+            )
+        x_grad = np.where(mask, grad / count, 0.0)
+        assert x_grad.shape == x_data.shape
+        self._x.grad = self._x.grad + x_grad
+
+
+class MaximumTensor(Tensor):
+    def __init__(self, x, y):
+        super().__init__(np.maximum(x.data, y.data))
+        self._x = x
+        self._y = y
+
+    def _local_backward(self):
+        x_data = self._x.data
+        y_data = self._y.data
+        ties = x_data == y_data
+        x_local = (x_data > y_data).astype(float) + 0.5 * ties
+        y_local = (y_data > x_data).astype(float) + 0.5 * ties
+        x_grad = _unbroadcast(self.grad * x_local, x_data.shape)
+        y_grad = _unbroadcast(self.grad * y_local, y_data.shape)
+        self._x.grad = self._x.grad + x_grad
+        self._y.grad = self._y.grad + y_grad
+
+
+class MinimumTensor(Tensor):
+    def __init__(self, x, y):
+        super().__init__(np.minimum(x.data, y.data))
+        self._x = x
+        self._y = y
+
+    def _local_backward(self):
+        x_data = self._x.data
+        y_data = self._y.data
+        ties = x_data == y_data
+        x_local = (x_data < y_data).astype(float) + 0.5 * ties
+        y_local = (y_data < x_data).astype(float) + 0.5 * ties
+        x_grad = _unbroadcast(self.grad * x_local, x_data.shape)
+        y_grad = _unbroadcast(self.grad * y_local, y_data.shape)
+        self._x.grad = self._x.grad + x_grad
+        self._y.grad = self._y.grad + y_grad
+
+
+class WhereTensor(Tensor):
+    def __init__(self, x, condition, y):
+        cond = np.asarray(condition, dtype=bool)
+        super().__init__(np.where(cond, x.data, y.data))
+        self._x = x
+        self._y = y
+        self._condition = cond
+
+    def _local_backward(self):
+        x_grad = _unbroadcast(
+            np.where(self._condition, self.grad, 0.0), self._x.data.shape
+        )
+        y_grad = _unbroadcast(
+            np.where(self._condition, 0.0, self.grad), self._y.data.shape
+        )
+        self._x.grad = self._x.grad + x_grad
+        self._y.grad = self._y.grad + y_grad
 
 
 class LogSoftmaxTensor(Tensor):
@@ -372,6 +727,7 @@ class LogSoftmaxTensor(Tensor):
     Numerically stable log-softmax: shifts by the row max before
     exponentiating so exp() never sees large positive logits.
     """
+
     def __init__(self, x, axis=-1):
         shifted = x.data - np.max(x.data, axis=axis, keepdims=True)
         log_sum_exp = np.log(np.sum(np.exp(shifted), axis=axis, keepdims=True))
@@ -395,6 +751,7 @@ class HuberTensor(Tensor):
     linear beyond -- keeps large-residual gradients bounded like MAE
     while staying differentiable (unlike MAE) near zero.
     """
+
     def __init__(self, x, delta=1.0):
         abs_x = np.abs(x.data)
         quadratic = 0.5 * x.data ** 2
@@ -433,6 +790,7 @@ class Conv2DTensor(Tensor):
     weight: (C_out, C_in, kh, kw)
     bias:   (C_out,)
     """
+
     def __init__(self, x, weight, bias, stride=1):
         B, C_in, H, W = x.data.shape
         C_out, _, kh, kw = weight.data.shape
@@ -487,3 +845,7 @@ class Conv2DTensor(Tensor):
         self._x.grad = self._x.grad + dx
         self._weight.grad = self._weight.grad + dw
         self._bias.grad = self._bias.grad + db
+
+
+def where(condition, x, y):
+    return _as_tensor(x).where(condition, y)
