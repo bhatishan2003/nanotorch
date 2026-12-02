@@ -34,8 +34,8 @@ The goal is to **learn**:
     - ✅ Huber Loss
 
 - **Training Utilities**
-    - ⬜ Learning Rate Scheduler
-    - ⬜ Gradient Clipping
+    - ✅ Learning Rate Scheduler
+    - ✅ Gradient Clipping
     - ✅ Early Stopping
 
 ## 📦 Installation
@@ -91,6 +91,34 @@ z.backward()
 print("z =", z.data)
 print("dz/dx =", x.grad)
 ```
+
+### 4️⃣ Learning Rate Scheduling & Gradient Clipping
+
+```python
+from nanotorch.optimizer import AdamOptimizer, StepLR, clip_grad_norm_
+
+optimizer = AdamOptimizer(model.parameters(), lr=1e-3)
+scheduler = StepLR(optimizer, step_size=10, gamma=0.5)
+
+for epoch in range(epochs):
+    for batch_x, batch_y in data_loader:
+        loss = loss_fn(model(batch_x), batch_y)
+
+        optimizer.zero_grad()
+        loss.backward()
+
+        # Clip gradients before the optimizer updates the parameters.
+        clip_grad_norm_(model.parameters(), max_norm=1.0)
+
+        optimizer.step()
+
+    # Advance the learning rate schedule once per epoch.
+    scheduler.step()
+```
+
+Available schedulers: `StepLR`, `ExponentialLR`, `CosineAnnealingLR`, and
+`ReduceLROnPlateau`. Gradient clipping helpers: `clip_grad_norm_` and
+`clip_grad_value_`.
 
 ## 📂 Examples
 
