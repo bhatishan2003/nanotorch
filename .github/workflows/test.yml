@@ -1,4 +1,4 @@
-name: CI (Optimizer Tests)
+name: CI (Tests)
 
 on:
   push:
@@ -25,10 +25,10 @@ jobs:
           pip install .[test]
           pip install -e .
 
-      - name: Run optimizer tests with coverage
+      - name: Run tests with coverage
         run: |
           pytest \
-            --cov=nanotorch.optimizer \
+            --cov=nanotorch \
             --cov-report=term-missing \
             --cov-report=xml \
             --cov-report=html \
