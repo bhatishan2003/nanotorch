@@ -1,4 +1,6 @@
 from .tensor import Tensor, Conv2DTensor, HuberTensor
+import copy
+import math
 import numpy as np
 from abc import ABC, abstractmethod
 
@@ -14,19 +16,25 @@ class BaseLayer(ABC):
         return self.forward(*args, **kwargs)
     
     def parameters(self):
-        """Collect direct Tensor parameters"""
+        """Collect direct Tensor parameters and parameters of child layers"""
         params = []
         for value in self.__dict__.values():
             if isinstance(value, Tensor):
                 params.append(value)
+            elif isinstance(value, BaseLayer):
+                params.extend(value.parameters())
             elif isinstance(value, (list, tuple)):
                 for item in value:
                     if isinstance(item, Tensor):
                         params.append(item)
+                    elif isinstance(item, BaseLayer):
+                        params.extend(item.parameters())
             elif isinstance(value, dict):
                 for item in value.values():
                     if isinstance(item, Tensor):
                         params.append(item)
+                    elif isinstance(item, BaseLayer):
+                        params.extend(item.parameters())
         return params
     
     def zero_grad(self):
@@ -49,7 +57,9 @@ class LinearLayer(BaseLayer):
         self.bias = Tensor(np.zeros((1, output_size)))
     
     def forward(self, x):
-        return (x @ self.weight) + (Tensor(np.ones((x.shape[0],1))) @ self.bias)
+        # Bias broadcasting works for both (batch, features) and
+        # (batch, seq_len, features) inputs.
+        return (x @ self.weight) + self.bias
 
 
 class MSELoss:
@@ -320,3 +330,338 @@ class BaseModel(ABC):
                     if isinstance(item, BaseLayer):
                         params.extend(item.parameters())
         return params
+
+
+# ---------------------------------------------------------------------------
+# Transformer building blocks
+# ---------------------------------------------------------------------------
+
+
+def gelu(x):
+    """
+    Gaussian Error Linear Unit using the tanh approximation.
+
+    GELU(x) = 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))
+
+    Composed from existing Tensor ops, so gradients come for free.
+    """
+    inner = (x + 0.044715 * (x ** 3)) * math.sqrt(2.0 / math.pi)
+    return 0.5 * x * (1.0 + inner.tanh())
+
+
+def causal_mask(size):
+    """Boolean lower-triangular mask; ``True`` means "may attend"."""
+    return np.tril(np.ones((size, size), dtype=bool))
+
+
+class LayerNorm(BaseLayer):
+    """
+    Layer normalization over the trailing ``normalized_shape`` dimensions.
+
+    Input:  (..., *normalized_shape)
+    Output: same shape
+    """
+
+    def __init__(self, normalized_shape, eps=1e-5):
+        if isinstance(normalized_shape, int):
+            normalized_shape = (normalized_shape,)
+        self.normalized_shape = tuple(normalized_shape)
+        self.eps = eps
+        self.weight = Tensor(np.ones(self.normalized_shape))
+        self.bias = Tensor(np.zeros(self.normalized_shape))
+
+    def forward(self, x):
+        ndim = x.data.ndim
+        axes = tuple(range(ndim - len(self.normalized_shape), ndim))
+        mean = x.mean(axis=axes, keepdims=True)
+        variance = ((x - mean) ** 2).mean(axis=axes, keepdims=True)
+        normalized = (x - mean) / ((variance + self.eps) ** 0.5)
+        return normalized * self.weight + self.bias
+
+
+class Embedding(BaseLayer):
+    """
+    Token embedding table.
+
+    ``indices`` may be a numpy array / list of integers or an integer Tensor.
+    Output shape is ``indices.shape + (embedding_dim,)``.
+    """
+
+    def __init__(self, num_embeddings, embedding_dim):
+        self.num_embeddings = num_embeddings
+        self.embedding_dim = embedding_dim
+        self.weight = Tensor(np.random.randn(num_embeddings, embedding_dim) * 0.02)
+
+    def forward(self, indices):
+        indices = indices.data if isinstance(indices, Tensor) else np.asarray(indices)
+        indices = np.asarray(indices, dtype=np.int64)
+        if np.any(indices < 0) or np.any(indices >= self.num_embeddings):
+            raise IndexError("embedding index out of range")
+        return self.weight[indices]
+
+
+class PositionalEncoding(BaseLayer):
+    """
+    Fixed sinusoidal positional encoding (Vaswani et al., 2017).
+
+    Adds a (1, seq_len, d_model) signal to an input of shape
+    (batch, seq_len, d_model) or (seq_len, d_model).
+    """
+
+    def __init__(self, d_model, max_len=5000):
+        position = np.arange(max_len)[:, None]
+        div_term = np.exp(np.arange(0, d_model, 2) * (-math.log(10000.0) / d_model))
+        pe = np.zeros((max_len, d_model))
+        pe[:, 0::2] = np.sin(position * div_term)
+        pe[:, 1::2] = np.cos(position * div_term[: d_model // 2])
+        # Stored as numpy so it is not picked up by parameters().
+        self._pe = pe[None, :, :]
+
+    def forward(self, x):
+        seq_len = x.shape[-2]
+        if seq_len > self._pe.shape[1]:
+            raise ValueError(
+                f"sequence length {seq_len} exceeds max_len {self._pe.shape[1]}"
+            )
+        return x + Tensor(self._pe[:, :seq_len, :], requires_grad=False)
+
+
+class MultiHeadAttention(BaseLayer):
+    """
+    Scaled dot-product multi-head attention.
+
+    Inputs:
+        query: (batch, tgt_len, d_model)
+        key:   (batch, src_len, d_model), defaults to ``query``
+        value: (batch, src_len, d_model), defaults to ``key``
+        mask:  boolean array broadcastable to (batch, heads, tgt_len, src_len);
+               ``True`` positions are allowed to attend.
+
+    Output: (batch, tgt_len, d_model)
+    """
+
+    def __init__(self, d_model, num_heads):
+        if d_model % num_heads != 0:
+            raise ValueError(
+                f"d_model ({d_model}) must be divisible by num_heads ({num_heads})"
+            )
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+
+        self.query = LinearLayer(d_model, d_model)
+        self.key = LinearLayer(d_model, d_model)
+        self.value = LinearLayer(d_model, d_model)
+        self.out = LinearLayer(d_model, d_model)
+
+    def _split_heads(self, x):
+        batch, seq_len, _ = x.shape
+        x = x.reshape(batch, seq_len, self.num_heads, self.head_dim)
+        return x.transpose(0, 2, 1, 3)  # (batch, heads, seq_len, head_dim)
+
+    def _merge_heads(self, x):
+        batch, heads, seq_len, head_dim = x.shape
+        x = x.transpose(0, 2, 1, 3)  # (batch, seq_len, heads, head_dim)
+        return x.reshape(batch, seq_len, heads * head_dim)
+
+    def forward(self, query, key=None, value=None, mask=None):
+        key = query if key is None else key
+        value = key if value is None else value
+
+        q = self._split_heads(self.query(query))
+        k = self._split_heads(self.key(key))
+        v = self._split_heads(self.value(value))
+
+        scores = (q @ k.transpose(0, 1, 3, 2)) * (1.0 / math.sqrt(self.head_dim))
+
+        if mask is not None:
+            mask = mask.data if isinstance(mask, Tensor) else np.asarray(mask)
+            scores = scores.where(mask.astype(bool), Tensor(-1e9, requires_grad=False))
+
+        attention = scores.softmax(axis=-1)
+        context = self._merge_heads(attention @ v)
+        return self.out(context)
+
+
+class FeedForward(BaseLayer):
+    """Position-wise feed-forward network: Linear -> activation -> Linear."""
+
+    def __init__(self, d_model, dim_feedforward=None, activation="gelu"):
+        self.dim_feedforward = dim_feedforward or 4 * d_model
+        self.activation = activation
+        self.linear1 = LinearLayer(d_model, self.dim_feedforward)
+        self.linear2 = LinearLayer(self.dim_feedforward, d_model)
+
+    def forward(self, x):
+        hidden = self.linear1(x)
+        if self.activation == "gelu":
+            hidden = gelu(hidden)
+        elif self.activation == "relu":
+            hidden = hidden.relu()
+        elif self.activation != "identity":
+            raise ValueError(f"unknown activation: {self.activation}")
+        return self.linear2(hidden)
+
+
+class TransformerEncoderLayer(BaseLayer):
+    """
+    Single transformer encoder layer.
+
+    ``norm_first=True`` uses pre-norm (the more common, easier-to-train
+    variant); ``False`` uses the original post-norm formulation.
+    """
+
+    def __init__(self, d_model, num_heads, dim_feedforward=None, norm_first=True):
+        self.self_attn = MultiHeadAttention(d_model, num_heads)
+        self.feed_forward = FeedForward(d_model, dim_feedforward)
+        self.norm1 = LayerNorm(d_model)
+        self.norm2 = LayerNorm(d_model)
+        self.norm_first = norm_first
+
+    def forward(self, x, mask=None):
+        if self.norm_first:
+            x = x + self.self_attn(self.norm1(x), mask=mask)
+            x = x + self.feed_forward(self.norm2(x))
+        else:
+            x = self.norm1(x + self.self_attn(x, mask=mask))
+            x = self.norm2(x + self.feed_forward(x))
+        return x
+
+
+class TransformerDecoderLayer(BaseLayer):
+    """
+    Single transformer decoder layer with masked self-attention and
+    encoder-decoder (cross) attention.
+    """
+
+    def __init__(self, d_model, num_heads, dim_feedforward=None, norm_first=True):
+        self.self_attn = MultiHeadAttention(d_model, num_heads)
+        self.cross_attn = MultiHeadAttention(d_model, num_heads)
+        self.feed_forward = FeedForward(d_model, dim_feedforward)
+        self.norm1 = LayerNorm(d_model)
+        self.norm2 = LayerNorm(d_model)
+        self.norm3 = LayerNorm(d_model)
+        self.norm_first = norm_first
+
+    def forward(self, x, memory, tgt_mask=None, memory_mask=None):
+        if self.norm_first:
+            x = x + self.self_attn(self.norm1(x), mask=tgt_mask)
+            x = x + self.cross_attn(
+                self.norm2(x), key=memory, value=memory, mask=memory_mask
+            )
+            x = x + self.feed_forward(self.norm3(x))
+        else:
+            x = self.norm1(x + self.self_attn(x, mask=tgt_mask))
+            x = self.norm2(
+                x + self.cross_attn(x, key=memory, value=memory, mask=memory_mask)
+            )
+            x = self.norm3(x + self.feed_forward(x))
+        return x
+
+
+class TransformerEncoder(BaseLayer):
+    """Stack of ``num_layers`` independently-initialized encoder layers."""
+
+    def __init__(self, encoder_layer, num_layers):
+        self.layers = [copy.deepcopy(encoder_layer) for _ in range(num_layers)]
+
+    def forward(self, x, mask=None):
+        for layer in self.layers:
+            x = layer(x, mask=mask)
+        return x
+
+
+class TransformerDecoder(BaseLayer):
+    """Stack of ``num_layers`` independently-initialized decoder layers."""
+
+    def __init__(self, decoder_layer, num_layers):
+        self.layers = [copy.deepcopy(decoder_layer) for _ in range(num_layers)]
+
+    def forward(self, x, memory, tgt_mask=None, memory_mask=None):
+        for layer in self.layers:
+            x = layer(x, memory, tgt_mask=tgt_mask, memory_mask=memory_mask)
+        return x
+
+
+class Transformer(BaseLayer):
+    """
+    Full encoder-decoder transformer.
+
+    Token ids of shape (batch, seq_len) go in; logits of shape
+    (batch, tgt_len, tgt_vocab_size) come out. Use ``causal_mask(tgt_len)``
+    as ``tgt_mask`` for autoregressive decoding.
+    """
+
+    def __init__(
+        self,
+        src_vocab_size,
+        tgt_vocab_size,
+        d_model=64,
+        num_heads=4,
+        num_encoder_layers=2,
+        num_decoder_layers=2,
+        dim_feedforward=None,
+        max_len=5000,
+        norm_first=True,
+    ):
+        self.d_model = d_model
+        self.src_embedding = Embedding(src_vocab_size, d_model)
+        self.tgt_embedding = Embedding(tgt_vocab_size, d_model)
+        self.positional_encoding = PositionalEncoding(d_model, max_len=max_len)
+
+        encoder_layer = TransformerEncoderLayer(
+            d_model, num_heads, dim_feedforward, norm_first=norm_first
+        )
+        decoder_layer = TransformerDecoderLayer(
+            d_model, num_heads, dim_feedforward, norm_first=norm_first
+        )
+        self.encoder = TransformerEncoder(encoder_layer, num_encoder_layers)
+        self.decoder = TransformerDecoder(decoder_layer, num_decoder_layers)
+        self.output_projection = LinearLayer(d_model, tgt_vocab_size)
+
+    def forward(
+        self,
+        src,
+        tgt,
+        src_mask=None,
+        tgt_mask=None,
+        memory_mask=None,
+    ):
+        src = self.positional_encoding(self.src_embedding(src))
+        memory = self.encoder(src, mask=src_mask)
+
+        tgt = self.positional_encoding(self.tgt_embedding(tgt))
+        output = self.decoder(
+            tgt, memory, tgt_mask=tgt_mask, memory_mask=memory_mask
+        )
+        return self.output_projection(output)
+
+
+class TransformerEncoderModel(BaseLayer):
+    """
+    Encoder-only transformer (BERT-style): token ids in, contextual hidden
+    states of shape (batch, seq_len, d_model) out.
+    """
+
+    def __init__(
+        self,
+        vocab_size,
+        d_model=64,
+        num_heads=4,
+        num_layers=2,
+        dim_feedforward=None,
+        max_len=5000,
+        norm_first=True,
+    ):
+        self.embedding = Embedding(vocab_size, d_model)
+        self.positional_encoding = PositionalEncoding(d_model, max_len=max_len)
+
+        encoder_layer = TransformerEncoderLayer(
+            d_model, num_heads, dim_feedforward, norm_first=norm_first
+        )
+        self.encoder = TransformerEncoder(encoder_layer, num_layers)
+        self.norm = LayerNorm(d_model)
+
+    def forward(self, tokens, mask=None):
+        x = self.positional_encoding(self.embedding(tokens))
+        return self.norm(self.encoder(x, mask=mask))
