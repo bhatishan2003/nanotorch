@@ -19,7 +19,7 @@ The goal is to **learn**:
     - ✅ LSTM Layer
     - ✅ GRU Layer
     - ✅ Convolutional (CNN) Layer
-    - ⬜ Transformer-based Layer
+    - ✅ Transformer-based Layer (encoder + decoder, multi-head attention, layer norm, positional encoding)
 
 - **Optimizers**
     - ✅ Stochastic Gradient Descent (SGD)
@@ -119,6 +119,44 @@ for epoch in range(epochs):
 Available schedulers: `StepLR`, `ExponentialLR`, `CosineAnnealingLR`, and
 `ReduceLROnPlateau`. Gradient clipping helpers: `clip_grad_norm_` and
 `clip_grad_value_`.
+
+### 5️⃣ Transformer
+
+`nanotorch.nn` includes the building blocks for an encoder-decoder
+transformer:
+
+- `Embedding` and `PositionalEncoding`
+- `MultiHeadAttention` (self- and cross-attention, optional mask)
+- `LayerNorm` and `FeedForward`
+- `TransformerEncoderLayer` / `TransformerEncoder`
+- `TransformerDecoderLayer` / `TransformerDecoder`
+- `Transformer` for the full encoder-decoder stack
+- `TransformerEncoderModel` for an encoder-only (BERT-style) model
+- `causal_mask` for autoregressive decoding
+
+```python
+import numpy as np
+from nanotorch.nn import Transformer, causal_mask
+
+model = Transformer(
+    src_vocab_size=100,
+    tgt_vocab_size=100,
+    d_model=32,
+    num_heads=4,
+    num_encoder_layers=2,
+    num_decoder_layers=2,
+)
+
+src = np.array([[1, 5, 7, 2]])
+tgt = np.array([[1, 8, 3]])
+
+# tgt_mask keeps each decoder position from seeing future tokens.
+logits = model(src, tgt, tgt_mask=causal_mask(tgt.shape[1]))
+print(logits.shape)  # (1, 3, 100)
+
+loss = logits.sum()
+loss.backward()
+```
 
 ## 📂 Examples
 
