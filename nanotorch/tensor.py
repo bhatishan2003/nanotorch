@@ -80,6 +80,11 @@ class Tensor:
     def shape(self):
         return self.data.shape
 
+    @property
+    def T(self):
+        """Reverse the order of all axes (numpy's ``.T`` semantics)."""
+        return self.transpose()
+
     def __len__(self):
         return len(self.data)
 
@@ -222,6 +227,10 @@ class Tensor:
             return Tensor(shifted - log_sum_exp, requires_grad=False)
         return LogSoftmaxTensor(self, axis=axis)
 
+    def softmax(self, axis=-1):
+        """Numerically stable softmax implemented as ``log_softmax`` + ``exp``."""
+        return self.log_softmax(axis=axis).exp()
+
     def relu(self):
         if not _tracking(self):
             return Tensor(np.maximum(self.data, 0), requires_grad=False)
@@ -268,6 +277,26 @@ class Tensor:
         if not _tracking(self):
             return Tensor(self.data.reshape(shape), requires_grad=False)
         return ReshapeTensor(self, shape)
+
+    def transpose(self, *axes):
+        """
+        Permute axes, numpy-style.
+
+        ``x.transpose()`` reverses all axes, ``x.transpose(0, 2, 1, 3)`` uses
+        the given order. A single tuple/list is also accepted.
+        """
+        if len(axes) == 1 and isinstance(axes[0], (tuple, list)):
+            axes = tuple(axes[0])
+        if not axes:
+            axes = tuple(reversed(range(self.data.ndim)))
+        axes = tuple(int(axis) % self.data.ndim for axis in axes)
+        if len(axes) != self.data.ndim or sorted(axes) != list(range(self.data.ndim)):
+            raise ValueError(
+                f"transpose axes {axes} must be a permutation of {tuple(range(self.data.ndim))}"
+            )
+        if not _tracking(self):
+            return Tensor(np.transpose(self.data, axes), requires_grad=False)
+        return TransposeTensor(self, axes)
 
     def _parents(self):
         """Direct graph dependencies (inputs) of this node, if any."""
@@ -480,8 +509,13 @@ class MatMulTensor(Tensor):
 
     def _local_backward(self):
         grad = self.grad
-        x_grad = grad @ self._y.data.T
-        y_grad = self._x.data.T @ grad
+        # Support both 2-D and batched matmul (``np.matmul`` semantics).
+        x_grad = _unbroadcast(
+            grad @ np.swapaxes(self._y.data, -1, -2), self._x.data.shape
+        )
+        y_grad = _unbroadcast(
+            np.swapaxes(self._x.data, -1, -2) @ grad, self._y.data.shape
+        )
         assert (
             x_grad.shape == self._x.data.shape
         ), f"x_grad shape mismatch: {x_grad.shape} != {self._x.data.shape}"
@@ -779,6 +813,19 @@ class ReshapeTensor(Tensor):
 
     def _local_backward(self):
         x_grad = self.grad.reshape(self._orig_shape)
+        assert x_grad.shape == self._x.data.shape
+        self._x.grad = self._x.grad + x_grad
+
+
+class TransposeTensor(Tensor):
+    def __init__(self, x, axes):
+        super().__init__(np.transpose(x.data, axes))
+        self._x = x
+        self._axes = axes
+        self._inverse_axes = tuple(np.argsort(axes))
+
+    def _local_backward(self):
+        x_grad = np.transpose(self.grad, self._inverse_axes)
         assert x_grad.shape == self._x.data.shape
         self._x.grad = self._x.grad + x_grad
 
